@@ -87,8 +87,10 @@ pub(super) fn lines(input: LineRender<'_, '_, '_>, out: &mut Vec<Draw>) {
     }
 }
 
-/// The run of clusters starting at `start` that share the style `style` (index `style_index`), with
-/// its glyphs, the text they draw and each glyph's byte range, as [`GlyphRun`].
+/// The run of clusters starting at `start` that share the style `style` (index `style_index`) and bidi
+/// level, with its glyphs, the text they draw and each glyph's byte range, as [`GlyphRun`]. In
+/// top-to-bottom `vert` text it also ends at a tab or a non-zero-width inline object; one that
+/// starts the run is a run of its own, with no glyphs.
 fn collect_glyph_run(ctx: &LineContext<'_, '_, '_>, start: usize, style_index: u32, style: &crate::para::StyleRun) -> GlyphRun {
     let (pl, para, line, x, base) = (ctx.pl, ctx.para, ctx.line, ctx.x, ctx.base);
     let si = style_index;
@@ -108,9 +110,18 @@ fn collect_glyph_run(ctx: &LineContext<'_, '_, '_>, start: usize, style_index: u
     let symbol_font = wordcraft_doc::symbol_fonts::is_symbol_font(&st.rc.font);
     // On a bidirectional line a run also ends where the direction does, so each piece reads one way.
     let level = |k: usize| k.checked_sub(line.c0).and_then(|i| line.vis.get(i)).map(|v| v.level);
+    let vert_down = ctx.down && st.rc.vert;
     while k < line.c1 {
         let Some(c) = pl.clusters.get(k) else { break };
         if c.style != si || level(k) != level(start) {
+            break;
+        }
+        // Horizontal-in-vertical runs must not span across tabs or inline objects, or
+        // `placement()` and `tate_chu_yoko()` include the gap width in the glyph layout.
+        if vert_down && (c.kind == ClKind::Tab || matches!(c.kind, ClKind::Object(_) if c.adv > 0.0)) {
+            if k == start {
+                k += 1;
+            }
             break;
         }
         let cx = x + line.cl_left(k).unwrap_or(0.0);
@@ -187,8 +198,9 @@ fn collect_glyph_run(ctx: &LineContext<'_, '_, '_>, start: usize, style_index: u
     GlyphRun { start, end: k, glyphs, text, ranges }
 }
 
-/// A run of clusters that share one style, with the glyphs it draws: their places on the line,
-/// the text they stand for, and that text's byte range per glyph.
+/// A run of clusters that share one style and bidi level (and, in top-to-bottom `vert` text, do
+/// not cross a tab or non-zero-width inline object), with the glyphs it draws: their places on the
+/// line, the text they stand for, and that text's byte range per glyph.
 struct GlyphRun {
     /// Cluster index of the run's first cluster.
     start: usize,
@@ -317,8 +329,15 @@ fn draw_glyph_run(ctx: &LineContext<'_, '_, '_>, mut run: GlyphRun, st: &crate::
     }
     let marks = run_marks(ctx, st);
     if marks.del_mark == Some(DeleteMark::Caret) {
-        // A caret where the text was, instead of the text.
-        deletion_caret(ctx, start, st, &marks, out);
+        // A caret where the text was, instead of the text. Only at the start of a style and bidi
+        // level stretch, so a `vert` run split at a tab or inline object draws one caret.
+        let level = |i: usize| i.checked_sub(ctx.line.c0).and_then(|j| ctx.line.vis.get(j)).map(|v| v.level);
+        let continues = start > ctx.line.c0
+            && ctx.pl.clusters.get(start - 1).zip(ctx.pl.clusters.get(start)).is_some_and(|(prev, cur)| prev.style == cur.style)
+            && level(start - 1) == level(start);
+        if !continues {
+            deletion_caret(ctx, start, st, &marks, out);
+        }
         return;
     }
     if marks.del_mark == Some(DeleteMark::Hash) {
@@ -358,11 +377,47 @@ fn draw_glyph_run(ctx: &LineContext<'_, '_, '_>, mut run: GlyphRun, st: &crate::
         x_scale: rc.scale / 100.0,
         link: rc.link.clone(),
     };
+    let end_k = decorated_end(ctx.pl, ctx.line, start, end);
     if !run.glyphs.is_empty() {
         if ctx.down && rc.vert {
-            // 縦中横: the run across the line, upright (see [`tate_chu_yoko`]).
-            let at = placement(ctx, start, end);
-            out.extend(tate_chu_yoko(&paint, run, at));
+            // 縦中横: the run across the line, upright (see [`tate_chu_yoko`]). Trailing
+            // line-end spaces do not get slots of their own, but remain emitted for PDF text.
+            // Under `DeleteMark::Hash`, every glyph (including trailing spaces) was replaced
+            // with a visible `#`, so keep it in `tate_chu_yoko` so it stays upright.
+            let vert_end = if marks.del_mark == Some(DeleteMark::Hash) { end } else { vert_line_end(ctx, start, end) };
+            let keep_g: usize = (start..vert_end)
+                .filter_map(|k| ctx.pl.clusters.get(k))
+                .filter(|c| matches!(c.kind, ClKind::Text | ClKind::Space))
+                .map(|c| c.g1.saturating_sub(c.g0) as usize)
+                .sum();
+            let tail = if keep_g < run.glyphs.len() {
+                let tail_glyphs = run.glyphs.split_off(keep_g);
+                let mut tail_ranges = run.ranges.split_off(keep_g);
+                let split_b = tail_ranges.iter().map(|r| r.start).min().unwrap_or(run.text.len()).min(run.text.len());
+                let tail_text = if run.text.is_char_boundary(split_b) {
+                    for r in &mut tail_ranges {
+                        r.start = r.start.saturating_sub(split_b);
+                        r.end = r.end.saturating_sub(split_b);
+                    }
+                    run.text.split_off(split_b)
+                } else {
+                    for r in &mut tail_ranges {
+                        *r = 0..0;
+                    }
+                    String::new()
+                };
+                Some((tail_glyphs, tail_text, tail_ranges))
+            } else {
+                None
+            };
+            if !run.glyphs.is_empty() {
+                let mut at = placement(ctx, start, vert_end);
+                at.base -= st.shift;
+                out.extend(tate_chu_yoko(&paint, run, at, marks.del_mark == Some(DeleteMark::Hash)));
+            }
+            if let Some((tail_glyphs, tail_text, tail_ranges)) = tail {
+                out.push(paint.glyphs(tail_glyphs, tail_text, tail_ranges));
+            }
         } else {
             out.push(paint.glyphs(run.glyphs, run.text, run.ranges));
         }
@@ -372,7 +427,6 @@ fn draw_glyph_run(ctx: &LineContext<'_, '_, '_>, mut run: GlyphRun, st: &crate::
     // done, or the run loses its underline, strikethrough and tracked-change marks.
     // Decorations across the run (underline skips trailing spaces of the line). Right-to-left
     // text inside a run can split it into several visual spans.
-    let end_k = decorated_end(ctx.pl, ctx.line, start, end);
     draw_run_decorations(ctx, (start, end_k), st, &marks, out);
     draw_emphasis_marks(ctx, (start, end_k), st, &marks, out);
 }
@@ -388,6 +442,32 @@ fn placement(ctx: &LineContext<'_, '_, '_>, run_start: usize, run_end: usize) ->
         _ => line.cl_left(run_end).unwrap_or(0.0),
     };
     Placement { start, end, base }
+}
+
+/// The cluster one past the `vert` run's last upright cluster: trailing blank clusters at the
+/// end of the line are left out regardless of style. A `ClKind::Space` cluster stays upright when
+/// it is a field result, when its text is not all whitespace (for example a space followed by a
+/// combining mark), or when it renders as a visible `#` under `DeleteMark::Hash`.
+fn vert_line_end(ctx: &LineContext<'_, '_, '_>, start: usize, end: usize) -> usize {
+    let mut blank = ctx.line.c1;
+    while blank > ctx.line.c0 {
+        let Some(c) = ctx.pl.clusters.get(blank - 1) else { break };
+        let is_blank = match c.kind {
+            ClKind::Marker | ClKind::LineBreak | ClKind::PageBreak | ClKind::ColumnBreak => true,
+            ClKind::Object(_) => c.adv == 0.0 && c.obj_h == 0.0,
+            ClKind::Space => {
+                ctx.pl.shown.binary_search_by_key(&(blank - 1), |(i, _, _)| *i).is_err()
+                    && ctx.para.and_then(|p| p.text.get(c.start..c.end)).is_none_or(|t| t.chars().all(char::is_whitespace))
+                    && ctx.pl.styles.get(c.style as usize).is_none_or(|st| run_marks(ctx, st).del_mark != Some(DeleteMark::Hash))
+            }
+            _ => false,
+        };
+        if !is_blank {
+            break;
+        }
+        blank -= 1;
+    }
+    end.min(blank).max(start)
 }
 
 /// The cluster one past the run's last that its decorations span: the trailing spaces, markers and
@@ -1147,7 +1227,7 @@ fn enclosures(ctx: &LineContext<'_, '_, '_>, out: &mut Vec<Draw>) {
 /// is the run's extent along the line (page coordinates of the unturned frame) and its baseline;
 /// `run` holds the glyphs, text and ranges [`lines`] built for it, its cluster indices unread;
 /// `paint` the face, colours and character scale (`w:w`) applied to each glyph as elsewhere.
-fn tate_chu_yoko(paint: &RunPaint, run: GlyphRun, at: Placement) -> Vec<Draw> {
+fn tate_chu_yoko(paint: &RunPaint, run: GlyphRun, at: Placement, hashed: bool) -> Vec<Draw> {
     let GlyphRun { glyphs, text, ranges, .. } = run;
     let (face, size, x_scale) = (paint.face, paint.size, paint.x_scale);
     let Placement { start, end, base } = at;
@@ -1172,18 +1252,22 @@ fn tate_chu_yoko(paint: &RunPaint, run: GlyphRun, at: Placement) -> Vec<Draw> {
     let mut out = Vec::with_capacity(n);
     for (k, slot) in slots.iter().enumerate() {
         let Some(&first) = glyphs.get(slot.start) else { continue };
-        // The cluster's advance along the line, which centres its ink in its em square: up to the
-        // next cluster's first glyph, else the cluster's own width from the face (a lone half-width
-        // digit is narrower than a whole em), so the glyph does not shift along the line.
-        let advance = match glyphs.get(slot.end) {
-            Some(next) => (first.1 - next.1).abs(),
-            None => slot
-                .clone()
-                .filter_map(|i| {
-                    glyphs.get(i).map(|&(gid, gx, _)| gx + face.advance(gid) as f32 * size / face.upem.max(1.0) as f32 * x_scale - first.1)
-                })
-                .fold(0.0, f32::max)
-                .abs(),
+        // The cluster's anchor along the line, which centres its extent on `cx`: non-final slots
+        // deliberately keep the pen advance to the next cluster's first glyph (matching existing
+        // layout); only the final slot (or every slot when `DeleteMark::Hash` replaced the glyphs with
+        // `'#'` while keeping original positions) uses the midpoint of `[min_left, max_right]` across
+        // all glyphs in the cluster so leftward combining-mark overhang is included (#12962).
+        let mid = match glyphs.get(slot.end) {
+            Some(next) if !hashed => first.1 + (first.1 - next.1).abs() / 2.0,
+            _ => {
+                let (min_l, max_r) = slot
+                    .clone()
+                    .filter_map(|i| {
+                        glyphs.get(i).map(|&(gid, gx, _)| (gx, gx + face.advance(gid) as f32 * size / face.upem.max(1.0) as f32 * x_scale))
+                    })
+                    .fold((f32::INFINITY, f32::NEG_INFINITY), |(lo, hi), (l, r)| (lo.min(l), hi.max(r)));
+                if min_l.is_finite() && max_r.is_finite() { (min_l + max_r) / 2.0 } else { first.1 }
+            }
         };
         // Reading order runs left to right on the turned page, so the first cluster is the
         // leftmost: x of a cluster is `turn origin - cy`, and frame y grows toward the line's start.
@@ -1192,10 +1276,8 @@ fn tate_chu_yoko(paint: &RunPaint, run: GlyphRun, at: Placement) -> Vec<Draw> {
             Some(t) => (t.to_string(), 0..t.len()),
             None => (String::new(), 0..0),
         };
-        let items = slot
-            .clone()
-            .filter_map(|i| glyphs.get(i).map(|&(gid, gx, gy)| (gid, cx - advance / 2.0 + (gx - first.1), cy + size * 0.38 + (gy - first.2))))
-            .collect();
+        let items =
+            slot.clone().filter_map(|i| glyphs.get(i).map(|&(gid, gx, gy)| (gid, cx + (gx - mid), cy + size * 0.38 + (gy - first.2)))).collect();
         out.push(Draw::Rotated {
             cx,
             cy,
@@ -1301,6 +1383,51 @@ fn equation(items: &[MItem], x: f32, base: f32, alpha: f32, screen: bool, out: &
                     equation(std::slice::from_ref(inner), x, base, alpha, screen, out);
                 }
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests_tate_chu_yoko {
+    use super::*;
+
+    /// A final multi-glyph cluster whose combining mark sits left of its base glyph (`gx < first.1`)
+    /// is centred on the full `[min_left, max_right]` extent, not only the rightward extent from `first.1`.
+    #[test]
+    fn tate_chu_yoko_final_slot_includes_leftward_overhang() {
+        crate::test_fonts();
+        let face = wordcraft_fonts::word::resolve("Source Sans 3", false, false).face;
+        let base_gid = face.glyph_for('1');
+        let mark_gid = face.glyph_for('\u{301}');
+        let size = 10.0;
+        let k = size / face.upem.max(1.0) as f32;
+        let base_adv = face.advance(base_gid) as f32 * k;
+        let mark_adv = face.advance(mark_gid) as f32 * k;
+        let paint =
+            RunPaint { face, size, color: Rgb(0, 0, 0), alpha: 1.0, synth_bold: false, synth_italic: false, text_bg: None, x_scale: 1.0, link: None };
+        let text = "1\u{301}".to_string();
+        let run = GlyphRun {
+            start: 0,
+            end: 1,
+            glyphs: vec![(base_gid, 10.0, 0.0), (mark_gid, 7.0, 0.0)],
+            ranges: vec![0..text.len(), 0..text.len()],
+            text,
+        };
+        let draws = tate_chu_yoko(&paint, run, Placement { start: 10.0, end: 10.0 + base_adv, base: 10.0 }, false);
+        assert_eq!(draws.len(), 1);
+        let mut found = None;
+        if let Draw::Rotated { cx, items, .. } = &draws[0]
+            && let [Draw::Glyphs { glyphs, .. }] = items.as_slice()
+        {
+            found = Some((*cx, glyphs.as_slice()));
+        }
+        assert!(found.is_some(), "expected one rotated glyphs draw: {draws:?}");
+        if let Some((cx, glyphs)) = found {
+            assert_eq!(glyphs.len(), 2);
+            let min_x = glyphs[0].1.min(glyphs[1].1);
+            let max_x = (glyphs[0].1 + base_adv).max(glyphs[1].1 + mark_adv);
+            let mid = (min_x + max_x) / 2.0;
+            assert!((mid - cx).abs() < 0.01, "cluster span [{min_x}, {max_x}] midpoint {mid} vs cx {cx}");
         }
     }
 }

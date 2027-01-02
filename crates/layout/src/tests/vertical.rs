@@ -270,6 +270,105 @@ fn tate_chu_yoko_stands_upright_across_a_top_to_bottom_line() {
     assert!(hdraws.iter().all(|d| !matches!(d, display::Draw::Rotated { .. })), "horizontal text draws no upright glyphs of its own");
 }
 
+/// Trailing line-end spaces in a `vert` run do not get a slot of their own: `"12 "` at the end
+/// of a top-to-bottom line places `"1"` and `"2"` at the same positions as `"12"`. Unlike
+/// `decorated_end` (which strips at most one trailing cluster), `vert_line_end` walks back from
+/// `line.c1` across styles over blank line-end clusters.
+#[test]
+fn tate_chu_yoko_ignores_trailing_line_spaces() {
+    let vert_doc = |text: &str| -> Document {
+        let mut d = Document::from_text(text);
+        d.last_section.text_direction = TextDirection::Down;
+        d.para_mut(StoryRef::Body, &Path::top(0))
+            .unwrap()
+            .format(0, text.len(), &|c: &mut CharProps| {
+                c.east_asian_layout = Some(EastAsianLayout { vert: Some(true), ..Default::default() });
+            })
+            .unwrap();
+        d
+    };
+    let plain = vert_doc("12");
+    let pl = lay(&plain);
+    let pm = rotated_marks(&display::page_display(&plain, &pl.pages[0], &Default::default()));
+    for text in ["12 ", "12  "] {
+        let spaced = vert_doc(text);
+        let sl = lay(&spaced);
+        let draws = display::page_display(&spaced, &sl.pages[0], &Default::default());
+        let sm = rotated_marks(&draws);
+        assert_eq!(sm.len(), 2, "{text:?}: trailing space must not allocate an upright slot: {sm:?}");
+        for ch in ["1", "2"] {
+            let a = pm.iter().find(|m| m.0 == ch).expect("digit in plain");
+            let b = sm.iter().find(|m| m.0 == ch).expect("digit in spaced");
+            assert!((a.1 - b.1).abs() < 0.01 && (a.2 - b.2).abs() < 0.01, "{text:?} {ch}: {a:?} vs {b:?}");
+        }
+        let has_space_text = draws.iter().any(|d| match d {
+            display::Draw::Turned { items, .. } => items.iter().any(|i| matches!(i, display::Draw::Glyphs { text: t, .. } if t == &text[2..])),
+            _ => false,
+        });
+        assert!(has_space_text, "{text:?}: trailing spaces stay in the glyph stream for PDF text");
+    }
+    let only_space = vert_doc(" ");
+    let ol = lay(&only_space);
+    let om = rotated_marks(&display::page_display(&only_space, &ol.pages[0], &Default::default()));
+    assert!(om.is_empty(), "a space-only vert run allocates no upright slot: {om:?}");
+
+    // A trailing `vert` space followed by differently formatted blank text (e.g. a non-`vert`
+    // space, manual line break, page break, or column break) is still a trailing line space and
+    // must not allocate a slot.
+    for tail in [" ", "\n", &wordcraft_doc::para::PAGE_BREAK.to_string(), &wordcraft_doc::para::COLUMN_BREAK.to_string()] {
+        let mut d = Document::from_text("12 ");
+        d.last_section.text_direction = TextDirection::Down;
+        let p = d.para_mut(StoryRef::Body, &Path::top(0)).unwrap();
+        p.format(0, 3, &|c: &mut CharProps| {
+            c.east_asian_layout = Some(EastAsianLayout { vert: Some(true), ..Default::default() });
+        })
+        .unwrap();
+        p.insert_text(3, tail, &CharProps::default()).unwrap();
+        let dl = lay(&d);
+        let dm = rotated_marks(&display::page_display(&d, &dl.pages[0], &Default::default()));
+        assert_eq!(dm.len(), 2, "tail {tail:?}: trailing vert space before non-vert blank must not allocate a slot: {dm:?}");
+        for ch in ["1", "2"] {
+            let a = pm.iter().find(|m| m.0 == ch).expect("digit in plain");
+            let b = dm.iter().find(|m| m.0 == ch).expect("digit in split-style");
+            assert!((a.1 - b.1).abs() < 0.01 && (a.2 - b.2).abs() < 0.01, "tail {tail:?} {ch}: {a:?} vs {b:?}");
+        }
+    }
+
+    // A trailing space carrying a combining mark forms a single `ClKind::Space` cluster whose
+    // text is not all whitespace; keep it upright in `tate_chu_yoko`.
+    let accented = vert_doc("12 \u{301}");
+    let al = lay(&accented);
+    let apl = para_of(&al, 0);
+    assert_eq!(apl.clusters.last().map(|c| c.kind), Some(crate::para::ClKind::Space), "expected trailing ' \\u{{301}}' to stay ClKind::Space");
+    let am = rotated_marks(&display::page_display(&accented, &al.pages[0], &Default::default()));
+    assert_eq!(am.len(), 3, "trailing space with combining mark stays upright: {am:?}");
+    assert!(am.iter().any(|m| m.0 == " \u{301}"), "the accented space cluster stays in Draw::Rotated: {am:?}");
+
+    // Under `DeleteMark::Hash`, the trailing space glyph becomes a visible `#`, so it stays
+    // upright in `tate_chu_yoko` with the rest of the run instead of being emitted lying down.
+    let mut hashed = vert_doc("12 ");
+    hashed.revisions.push(wordcraft_doc::Revision::new(wordcraft_doc::RevisionKind::Delete, "Ana", ""));
+    hashed.para_mut(StoryRef::Body, &Path::top(0)).unwrap().format(0, 3, &|c: &mut CharProps| c.del = Some(0)).unwrap();
+    let hl = lay(&hashed);
+    let mut opts = display::DisplayOptions { markup: true, ..Default::default() };
+    opts.revisions.delete_mark = display::DeleteMark::Hash;
+    let hmarks = rotated_marks(&display::page_display(&hashed, &hl.pages[0], &opts));
+    assert_eq!(hmarks.len(), 3, "deleted vert run with trailing space keeps all three '#' marks upright: {hmarks:?}");
+
+    // When only the final space is deleted under `DeleteMark::Hash`, that space renders as a
+    // visible `#` so the blank scan stops there and does not trim the ordinary space before it.
+    let mut tail_hashed = vert_doc("12  ");
+    tail_hashed.revisions.push(wordcraft_doc::Revision::new(wordcraft_doc::RevisionKind::Delete, "Ana", ""));
+    tail_hashed.para_mut(StoryRef::Body, &Path::top(0)).unwrap().format(3, 4, &|c: &mut CharProps| c.del = Some(0)).unwrap();
+    let thl = lay(&tail_hashed);
+    let thmarks = rotated_marks(&display::page_display(&tail_hashed, &thl.pages[0], &opts));
+    assert_eq!(
+        thmarks.iter().map(|m| m.0.as_str()).collect::<Vec<_>>(),
+        vec!["1", "2", " ", " "],
+        "ordinary space before a visible DeleteMark::Hash space keeps its upright slot: {thmarks:?}"
+    );
+}
+
 /// A `vert` run keeps its decorations and tracked-change marks: its underline, strikethrough and
 /// double strike, a deleted run's strike and an inserted run's underline each still emit a
 /// [`display::Draw::Line`]. Drawn along the run's line span (Word draws them under each upright
@@ -425,6 +524,111 @@ fn tate_chu_yoko_keeps_a_multi_glyph_cluster_in_one_slot() {
     let marks = rotated_marks(&display::page_display(&d, &l.pages[0], &Default::default()));
     let drawn = marks.iter().filter(|m| m.0 == cluster).count();
     assert_eq!(drawn, 1, "the cluster is drawn in one slot, its text once: {marks:?}");
+}
+
+/// A `vert` run with superscript, subscript, or raised/lowered `w:position` shifts across the
+/// vertical line by `st.shift`, matching its underline and strikethrough rather than snapping back
+/// to the unshifted baseline.
+#[test]
+fn tate_chu_yoko_preserves_baseline_shift() {
+    use wordcraft_doc::props::VertAlign;
+    let measure = |f: &dyn Fn(&mut CharProps)| -> (f32, f32, f32, f32, f32) {
+        let mut d = Document::from_text("12");
+        d.last_section.text_direction = TextDirection::Down;
+        d.para_mut(StoryRef::Body, &Path::top(0))
+            .unwrap()
+            .format(0, 2, &|c: &mut CharProps| {
+                c.east_asian_layout = Some(EastAsianLayout { vert: Some(true), ..Default::default() });
+                c.underline = Some(Underline::Single);
+                f(c);
+            })
+            .unwrap();
+        let l = lay(&d);
+        let pl = para_of(&l, 0);
+        let st = &pl.styles[pl.clusters[0].style as usize];
+        let line = pl.lines.first().expect("one line");
+        let base = line.baseline - line.top;
+        let draws = display::page_display(&d, &l.pages[0], &Default::default());
+        let turned = draws.iter().find_map(|x| match x {
+            display::Draw::Turned { items, .. } => Some(items),
+            _ => None,
+        });
+        let cys: Vec<f32> = turned
+            .into_iter()
+            .flatten()
+            .filter_map(|it| match it {
+                display::Draw::Rotated { cy, items, .. } if items.iter().any(|g| matches!(g, display::Draw::Glyphs { .. })) => Some(*cy),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(cys.len(), 2, "two upright digits");
+        let uy = turned
+            .into_iter()
+            .flatten()
+            .find_map(|it| match it {
+                display::Draw::Line { y0, .. } => Some(*y0),
+                _ => None,
+            })
+            .expect("underline");
+        (base, st.size, st.shift, (cys[0] + cys[1]) / 2.0, uy)
+    };
+    let cases: [(&str, &dyn Fn(&mut CharProps)); 3] = [
+        ("superscript", &|c| c.vert_align = Some(VertAlign::Superscript)),
+        ("subscript", &|c| c.vert_align = Some(VertAlign::Subscript)),
+        ("raised position", &|c| c.position = Some(4.0)),
+    ];
+    for (name, f) in cases {
+        let (base, size, shift, mid_cy, uy) = measure(f);
+        assert!(shift.abs() > 0.5, "{name}: non-zero shift {shift}");
+        let expected_cy = base - shift - size * 0.38;
+        assert!((mid_cy - expected_cy).abs() < 0.01, "{name}: mid_cy={mid_cy} expected={expected_cy} (base={base}, shift={shift}, size={size})");
+        assert!((uy - (base - shift + size * 0.12)).abs() < 0.01, "{name}: underline follows shift");
+    }
+}
+
+/// Under [`display::DeleteMark::Hash`], every slot of a `vert` run draws `'#'`, so each slot is
+/// centred using `'#'`'s own advance rather than the replaced character's original advance.
+#[test]
+fn tate_chu_yoko_hash_delete_mark_centres_with_hash_advance() {
+    let text = "iW";
+    let mut d = Document::from_text(text);
+    d.last_section.text_direction = TextDirection::Down;
+    d.revisions.push(wordcraft_doc::Revision::new(wordcraft_doc::RevisionKind::Delete, "Ana", ""));
+    d.para_mut(StoryRef::Body, &Path::top(0))
+        .unwrap()
+        .format(0, text.len(), &|c: &mut CharProps| {
+            c.east_asian_layout = Some(EastAsianLayout { vert: Some(true), ..Default::default() });
+            c.del = Some(0);
+        })
+        .unwrap();
+    let l = lay(&d);
+    let pl = para_of(&l, 0);
+    let st = &pl.styles[pl.clusters[0].style as usize];
+    let hash_gid = st.face.glyph_for('#');
+    let hash_adv = st.face.advance(hash_gid) as f32 * st.size / st.face.upem.max(1.0) as f32;
+
+    let mut opts = display::DisplayOptions { markup: true, ..Default::default() };
+    opts.revisions.delete_mark = display::DeleteMark::Hash;
+    let draws = display::page_display(&d, &l.pages[0], &opts);
+    let mut pens = Vec::new();
+    for draw in &draws {
+        let display::Draw::Turned { items, .. } = draw else { continue };
+        for it in items {
+            let display::Draw::Rotated { cx, items, .. } = it else { continue };
+            for i in items {
+                if let display::Draw::Glyphs { text, glyphs, .. } = i {
+                    assert_eq!(glyphs.len(), 1, "one glyph per slot for {text:?}");
+                    assert_eq!(glyphs[0].0, hash_gid, "deleted vert glyph shows as '#' for {text:?}");
+                    pens.push((text.clone(), glyphs[0].1, *cx));
+                }
+            }
+        }
+    }
+    assert_eq!(pens.len(), 2, "both deleted characters drawn as '#': {pens:?}");
+    for (ch, pen_x, cx) in &pens {
+        let centred = 2.0 * (cx - pen_x);
+        assert!((centred - hash_adv).abs() < 0.05, "{ch}: centred advance {centred} vs hash advance {hash_adv}");
+    }
 }
 
 #[test]
@@ -742,4 +946,118 @@ fn turned_line_does_not_cross_pages_in_a_header_text_box() {
         assert!(l.turned_line(&at(1, 1), None, true, page).is_none(), "next from the last column on page {page}");
         assert!(l.turned_line(&at(0, 1), None, false, page).is_none(), "previous from the first column on page {page}");
     }
+}
+
+/// A `vert` run in top-to-bottom text must break at tabs and non-zero-width inline objects
+/// sharing the same style, instead of spanning and spacing its digits across the gap.
+#[test]
+fn tate_chu_yoko_breaks_at_tabs_and_inline_objects() {
+    let vert = |c: &mut CharProps| {
+        c.east_asian_layout = Some(EastAsianLayout { vert: Some(true), ..Default::default() });
+    };
+    let cx_of = |d: &Document, ch: &str| -> f32 {
+        let l = lay(d);
+        let draws = display::page_display(d, &l.pages[0], &Default::default());
+        draws
+            .iter()
+            .find_map(|x| match x {
+                display::Draw::Turned { items, .. } => items.iter().find_map(|it| match it {
+                    display::Draw::Rotated { cx, items, .. }
+                        if items.iter().any(|g| matches!(g, display::Draw::Glyphs { text, .. } if text == ch)) =>
+                    {
+                        Some(*cx)
+                    }
+                    _ => None,
+                }),
+                _ => None,
+            })
+            .expect("upright glyph drawn")
+    };
+    let cluster_mid = |d: &Document, ch: char| -> (f32, f32) {
+        let l = lay(d);
+        let pl = para_of(&l, 0);
+        let line = pl.lines.first().expect("one line");
+        let off = d.para(StoryRef::Body, &Path::top(0)).unwrap().text.find(ch).expect("char");
+        let k = pl.clusters.iter().position(|c| c.start == off).expect("cluster");
+        let a = line.cl_left(k).expect("left");
+        let b = line.cl_right(k).expect("right");
+        ((a + b) / 2.0, b - a)
+    };
+
+    // "1\t2": each digit stands at its own cluster midpoint, not shifted into the tab gap.
+    let mut tab_mid = Document::from_text("1\t2");
+    tab_mid.last_section.text_direction = TextDirection::Down;
+    tab_mid.para_mut(StoryRef::Body, &Path::top(0)).unwrap().format(0, 3, &vert).unwrap();
+    for ch in ['1', '2'] {
+        let (mid, _) = cluster_mid(&tab_mid, ch);
+        let cx = cx_of(&tab_mid, &ch.to_string());
+        assert!((cx - mid).abs() < 0.05, "tab between digits: {ch} cx={cx} mid={mid}");
+    }
+
+    // "12\t" and "\t12": the pair's midpoint matches the digits alone, excluding the tab.
+    for text in ["12\t", "\t12"] {
+        let mut d = Document::from_text(text);
+        d.last_section.text_direction = TextDirection::Down;
+        d.para_mut(StoryRef::Body, &Path::top(0)).unwrap().format(0, text.len(), &vert).unwrap();
+        let (m1, w1) = cluster_mid(&d, '1');
+        let (m2, w2) = cluster_mid(&d, '2');
+        let pair_mid = ((m1 - w1 / 2.0) + (m2 + w2 / 2.0)) / 2.0;
+        let cx = cx_of(&d, "1");
+        assert!((cx - pair_mid).abs() < 0.05, "{text:?}: cx={cx} pair_mid={pair_mid}");
+    }
+
+    // "1<inline shape>2": each digit stands at its own cluster midpoint, not across the shape.
+    let mut obj_doc = Document::from_text("12");
+    obj_doc.last_section.text_direction = TextDirection::Down;
+    let shape = InlineObject::Shape {
+        kind: wordcraft_doc::para::ShapeKind::Rectangle,
+        w: 30.0,
+        h: 12.0,
+        fill: None,
+        stroke: None,
+        stroke_width: 1.0,
+        float: Default::default(),
+        story: None,
+        effects: Default::default(),
+        freeform: None,
+        extra: Default::default(),
+    };
+    let p = obj_doc.para_mut(StoryRef::Body, &Path::top(0)).unwrap();
+    p.insert_object(1, shape, &Default::default()).unwrap();
+    let len = p.len();
+    p.format(0, len, &vert).unwrap();
+    for ch in ['1', '2'] {
+        let (mid, _) = cluster_mid(&obj_doc, ch);
+        let cx = cx_of(&obj_doc, &ch.to_string());
+        assert!((cx - mid).abs() < 0.05, "inline object between digits: {ch} cx={cx} mid={mid}");
+    }
+}
+
+/// A deleted `vert` stretch spanning a tab still draws a single caret when deletions use
+/// `DeleteMark::Caret`, even though the run breaks at the tab.
+#[test]
+fn tate_chu_yoko_deleted_across_tab_draws_one_caret() {
+    let mut d = Document::from_text("1\t2");
+    d.last_section.text_direction = TextDirection::Down;
+    d.para_mut(StoryRef::Body, &Path::top(0))
+        .unwrap()
+        .format(0, 3, &|c: &mut CharProps| {
+            c.east_asian_layout = Some(EastAsianLayout { vert: Some(true), ..Default::default() });
+            c.del = Some(1);
+        })
+        .unwrap();
+    let l = lay(&d);
+    let mut opts = display::DisplayOptions { markup: true, ..Default::default() };
+    opts.revisions.delete_mark = display::DeleteMark::Caret;
+    let draws = display::page_display(&d, &l.pages[0], &opts);
+    let strokes = draws
+        .iter()
+        .filter_map(|x| match x {
+            display::Draw::Turned { items, .. } => Some(items),
+            _ => None,
+        })
+        .flatten()
+        .filter(|it| matches!(it, display::Draw::Line { .. }))
+        .count();
+    assert_eq!(strokes, 2, "one caret (two strokes) for the whole deleted stretch");
 }
