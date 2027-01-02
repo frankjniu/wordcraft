@@ -413,7 +413,7 @@ fn draw_glyph_run(ctx: &LineContext<'_, '_, '_>, mut run: GlyphRun, st: &crate::
             if !run.glyphs.is_empty() {
                 let mut at = placement(ctx, start, vert_end);
                 at.base -= st.shift;
-                out.extend(tate_chu_yoko(&paint, run, at));
+                out.extend(tate_chu_yoko(&paint, run, at, marks.del_mark == Some(DeleteMark::Hash)));
             }
             if let Some((tail_glyphs, tail_text, tail_ranges)) = tail {
                 out.push(paint.glyphs(tail_glyphs, tail_text, tail_ranges));
@@ -1227,7 +1227,7 @@ fn enclosures(ctx: &LineContext<'_, '_, '_>, out: &mut Vec<Draw>) {
 /// is the run's extent along the line (page coordinates of the unturned frame) and its baseline;
 /// `run` holds the glyphs, text and ranges [`lines`] built for it, its cluster indices unread;
 /// `paint` the face, colours and character scale (`w:w`) applied to each glyph as elsewhere.
-fn tate_chu_yoko(paint: &RunPaint, run: GlyphRun, at: Placement) -> Vec<Draw> {
+fn tate_chu_yoko(paint: &RunPaint, run: GlyphRun, at: Placement, hashed: bool) -> Vec<Draw> {
     let GlyphRun { glyphs, text, ranges, .. } = run;
     let (face, size, x_scale) = (paint.face, paint.size, paint.x_scale);
     let Placement { start, end, base } = at;
@@ -1254,11 +1254,12 @@ fn tate_chu_yoko(paint: &RunPaint, run: GlyphRun, at: Placement) -> Vec<Draw> {
         let Some(&first) = glyphs.get(slot.start) else { continue };
         // The cluster's anchor along the line, which centres its extent on `cx`: non-final slots
         // deliberately keep the pen advance to the next cluster's first glyph (matching existing
-        // layout); only the final slot uses the midpoint of `[min_left, max_right]` across all
-        // glyphs in the cluster so leftward combining-mark overhang is included (#12962).
+        // layout); only the final slot (or every slot when `DeleteMark::Hash` replaced the glyphs with
+        // `'#'` while keeping original positions) uses the midpoint of `[min_left, max_right]` across
+        // all glyphs in the cluster so leftward combining-mark overhang is included (#12962).
         let mid = match glyphs.get(slot.end) {
-            Some(next) => first.1 + (first.1 - next.1).abs() / 2.0,
-            None => {
+            Some(next) if !hashed => first.1 + (first.1 - next.1).abs() / 2.0,
+            _ => {
                 let (min_l, max_r) = slot
                     .clone()
                     .filter_map(|i| {
@@ -1412,7 +1413,7 @@ mod tests_tate_chu_yoko {
             ranges: vec![0..text.len(), 0..text.len()],
             text,
         };
-        let draws = tate_chu_yoko(&paint, run, Placement { start: 10.0, end: 10.0 + base_adv, base: 10.0 });
+        let draws = tate_chu_yoko(&paint, run, Placement { start: 10.0, end: 10.0 + base_adv, base: 10.0 }, false);
         assert_eq!(draws.len(), 1);
         let mut found = None;
         if let Draw::Rotated { cx, items, .. } = &draws[0]
